@@ -844,6 +844,53 @@ class SqueezeAt100(unittest.TestCase):
         self.assertEqual((d["action"], d["target"]), ("reset", 2))
 
 
+class LaneSoftLeave(unittest.TestCase):
+    """watch <g> leave <pct> (1.26): a lane leaves its seat once the 5h
+    reaches pct if another seat of its pool has room, so its sessions rarely
+    hit the wall; with no seat with room it stays, up to LEAVE as before."""
+
+    def rows(self, over=None):
+        rows = [acct(n, reserved=True, u5=0, u7=u7, r7=NOW + h * H)
+                for n, u7, h in ((11, 30, 100), (12, 50, 120), (13, 60, 140))]
+        for r in rows:
+            r.update((over or {}).get(r["n"], {}))
+        return rows
+
+    def lane(self, rows, soft, state=None, lane=11, engine=None):
+        return (engine or E100)["lane_decide"](rows, lane, [11, 12, 13], NOW,
+                                               dict(state or LONG_AGO), soft=soft)
+
+    def test_below_the_soft_level_it_stays(self):
+        d = self.lane(self.rows({11: {"u5": 89}}), 90)
+        self.assertEqual((d["action"], d["target"]), ("stay", 11))
+
+    def test_past_it_it_goes_to_a_seat_with_room(self):
+        d = self.lane(self.rows({11: {"u5": 91}}), 90)
+        self.assertEqual((d["action"], d["target"]), ("switch", 12))
+        self.assertIn("90%", d["reason"])
+
+    def test_even_over_a_pick_by_hand_and_the_dwell_time(self):
+        state = {"manual": True, "last_switch": NOW - 60}
+        d = self.lane(self.rows({11: {"u5": 95}}), 90, state=state)
+        self.assertEqual((d["action"], d["target"]), ("switch", 12))
+
+    def test_with_no_seat_with_room_it_stays_up_to_the_hard_limit(self):
+        full = {12: {"u5": 85}, 13: {"u7": 99}}
+        d = self.lane(self.rows({11: {"u5": 95}, **full}), 90)
+        self.assertEqual((d["action"], d["target"]), ("stay", 11))
+        d = self.lane(self.rows({11: {"u5": 100}, **full}), 90)
+        self.assertEqual((d["action"], d["target"]), ("switch", 12))
+
+    def test_unset_it_changes_nothing(self):
+        d = self.lane(self.rows({11: {"u5": 95}}), None)
+        self.assertEqual((d["action"], d["target"]), ("stay", 11))
+
+    def test_it_never_goes_back_onto_a_seat_past_it(self):
+        # on #12 now; #11 is past the soft level: not a target (no room)
+        d = self.lane(self.rows({11: {"u5": 91}}), 90, lane=12)
+        self.assertNotEqual(d["target"], 11)
+
+
 class Unblock(unittest.TestCase):
     def test_lifts_at_the_renewal(self):
         r = acct(1, u7=100, r7=NOW + 30 * H)

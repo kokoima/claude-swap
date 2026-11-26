@@ -534,6 +534,30 @@ class WatchOrder(unittest.TestCase):
         self.store["watch_groups"]["kokoima"]["on"] = False
         self.assertEqual(O.watch_brief(self.store, "kokoima"), "off · order semana")
 
+    def test_a_soft_leave_level_is_set_kept_and_told(self):
+        self.assertIsNone(O.watch_leave(self.store, "kokoima"))
+        self.assertIsNone(O.watch_group(self.store, "kokoima", ["leave", "90"]))
+        self.assertEqual(O.watch_leave(self.store, "kokoima"), 90)
+        self.assertIsNone(O.watch_group(self.store, "kokoima", ["on"]))
+        self.assertIsNone(O.watch_group(self.store, "kokoima", ["order", "libre"]))
+        self.assertEqual(self.store["watch_groups"]["kokoima"],
+                         {"on": True, "seats": None, "resets": False, "order": "libre",
+                          "leave": 90})
+        self.assertEqual(O.watch_brief(self.store, "kokoima"),
+                         "on · every seat · no free resets · order libre · leaves at 5h 90%")
+        self.assertIsNone(O.watch_group(self.store, "kokoima", ["leave", "off"]))
+        self.assertNotIn("leave", self.store["watch_groups"]["kokoima"])
+        before = json.dumps(self.store, sort_keys=True)
+        for bad in (["leave", "0"], ["leave", "100"], ["leave", "x"], ["leave"]):
+            self.assertTrue(O.watch_group(self.store, "kokoima", bad))
+        self.assertEqual(json.dumps(self.store, sort_keys=True), before)
+        self.assertIn("leave <pct>", O.WATCH_USAGE)
+
+    def test_the_watch_passes_each_lanes_soft_level(self):
+        with open(SCRIPT) as f:
+            src = f.read()
+        self.assertTrue("soft=oauth.watch_leave(store, k or oauth.default_group(store))" in src)
+
     def test_the_watch_follows_each_groups_order(self):
         # the daemon: general's turn and every lane's take their group's order
         with open(SCRIPT) as f:
@@ -542,7 +566,7 @@ class WatchOrder(unittest.TestCase):
         self.assertIn("gen_order = oauth.watch_order(store, oauth.GENERAL)", run)
         self.assertRegex(run, r"engine\.general_step\([^\n]*\n[^\n]*order=gen_order\)")
         self.assertIn("order = oauth.watch_order(store, k or oauth.default_group(store))", run)
-        self.assertRegex(run, r"engine\.lane_decide\([^\n]*\n[^\n]*resets, model, order=order\)")
+        self.assertRegex(run, r"engine\.lane_decide\([^\n]*\n[^\n]*resets, model, order=order[,)]")
         self.assertIn("engine.with_rates(", run)
 
 

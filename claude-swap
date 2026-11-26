@@ -24,7 +24,7 @@
 
 set -e
 
-VERSION="1.25.8"
+VERSION="1.26.0"
 STORE="${CLAUDE_SWAP_STORE:-$HOME/.claude/claude-swap.json}"
 # A session of `claude-swap run` on a full login has its lane's own
 # CLAUDE_CONFIG_DIR, which the commands it runs inherit: claude-swap itself
@@ -737,18 +737,32 @@ def decide(rows, active, now, state, auto_reset=False, model=None, order=CADUCA)
     return out("stay", active, f"#{active} goes first")
 
 
-def lane_decide(rows, lane, pool, now, state, auto_reset=False, model=None, order=CADUCA):
+def lane_decide(rows, lane, pool, now, state, auto_reset=False, model=None, order=CADUCA,
+                soft=None):
     """The reserved sessions (claude-swap run), moved like the shared login
     but only among pool, the reserved accounts the watch may put them on.
     None when they are not the watch's to move: no pool, or on an account
     outside it (a pick by hand there is left alone). A seat's reset is only
     spent once every seat in the pool is at its limit, and not on a seat
     that only spent its 5h when the wall lifts by itself within WALL_SOON.
-    order: where to move them (decide's)."""
+    order: where to move them (decide's). soft (watch <g> leave, 1.26): the
+    5h % past which they leave their seat for one with room (roomy), over a
+    pick by hand and the dwell time, so they rarely hit the wall; with no
+    seat with room they stay, up to LEAVE. A seat left so is no target until
+    its 5h has room again."""
     if len(pool) < 2 or lane not in pool:
         return None
     sub = [dict(r, reserved=False) for r in rows if r["n"] in pool]
     d = decide(sub, lane, now, state, False, model, order)
+    cur = next((r for r in sub if r["n"] == lane), None)
+    if (soft and d["action"] == "stay" and cur and eligible(cur)
+            and (cur.get("u5") or 0) >= soft):
+        to = next((r for r in rank(sub, now, model, order) if r["n"] != lane
+                   and not blocked(r, model) and roomy(r, now, model)), None)
+        if to:
+            return dict(d, action="switch", target=to["n"],
+                        reason=f"#{lane} past {soft}% of its 5h ({usage(cur, model)});"
+                               f" #{to['n']} has room ({usage(to, model)})")
     if auto_reset and d["action"] == "wall":
         ranked = rank(sub, now, model)
         lifts = lifts_at(ranked, now, model)
@@ -3069,8 +3083,8 @@ def rotation(store, group=None):
 # write a group's whole, and only when it changes.
 
 WATCH_USAGE = ("Usage: claude-swap watch [start [--auto-reset] | stop | status"
-               " | <g> [on|off | seats <n> ...|all | resets on|off | order <key>]"
-               " | reserved [g] [n ...|off]]")
+               " | <g> [on|off | seats <n> ...|all | resets on|off | order <key>"
+               " | leave <pct>|off] | reserved [g] [n ...|off]]")
 
 # The orders a group's watch may go by (1.23): engine.ORDERS' keys, which a
 # test keeps equal. caduca, the order up to 1.22, is never written down.
@@ -3090,6 +3104,11 @@ def watch_order(store, g):
     got = (store.get("watch_groups") or {}).get(g)
     o = got.get("order") if isinstance(got, dict) else None
     return o if o in ORDER_KEYS else ORDER_DEFAULT
+
+def watch_leave(store, g):
+    """Group g's soft 5h level (watch <g> leave, 1.26), or None."""
+    v = ((store.get("watch_groups") or {}).get(g) or {}).get("leave")
+    return v if isinstance(v, int) and 0 < v < 100 else None
 
 def watch_config(store, g, auto_reset=False):
     """Group g's watch: {"on", "seats", "resets"}. What `claude-swap watch
@@ -3150,6 +3169,8 @@ def watch_brief(store, g, auto_reset=False):
     cfg = watch_config(store, g, auto_reset)
     order = watch_order(store, g)
     by = "" if order == ORDER_DEFAULT else f" · order {order}"
+    lv = watch_leave(store, g)
+    by += f" · leaves at 5h {lv}%" if lv else ""
     if not cfg["on"]:
         return "off" + by
     seats = watch_seats(store, g)
@@ -3174,7 +3195,13 @@ def watch_group(store, g, args, auto_reset=False):
         return f"Error: there is no group {g}"
     was, order = watch_config(store, g, auto_reset), watch_order(store, g)
     cfg, new_order = dict(was), order
-    if len(args) == 2 and args[0] == "order":
+    lv = new_lv = watch_leave(store, g)
+    if len(args) == 2 and args[0] == "leave":
+        x = args[1]
+        if x != "off" and not (x.isdigit() and 0 < int(x) < 100):
+            return "Error: leave takes a 5h % from 1 to 99, or off"
+        new_lv = None if x == "off" else int(x)
+    elif len(args) == 2 and args[0] == "order":
         err = order_error(args[1])
         if err:
             return err
@@ -3205,9 +3232,11 @@ def watch_group(store, g, args, auto_reset=False):
         cfg["seats"] = [accounts[n - 1]["email"] for n in picked]
     else:
         return WATCH_USAGE
-    if cfg != was or new_order != order:
+    if cfg != was or new_order != order or new_lv != lv:
         if new_order != ORDER_DEFAULT:
             cfg["order"] = new_order
+        if new_lv:
+            cfg["leave"] = new_lv
         store["watch_groups"] = {**(store.get("watch_groups") or {}), g: cfg}
     return None
 
@@ -4365,7 +4394,8 @@ def lane_cards(store, rows, now, pref, auto, sessions):
                      "reason": oauth.left_out_reason(store, n, by_n[n]["error"], by_n[n]["plan"],
                                                      is_free(by_n[n]["plan"]))}
                     for n in sorted(ns + strays) if n not in ranked]
-        ld = engine.lane_decide(seats, ln, rot, now, {}, False, pref, order=by) if watched else None
+        ld = (engine.lane_decide(seats, ln, rot, now, {}, False, pref, order=by,
+                                   soft=oauth.watch_leave(store, g)) if watched else None)
         if ld is None:
             ld = engine.decide(seats, ln, now, {}, False, pref, order=by)
         k = oauth.lane_key(store, g)
@@ -6673,7 +6703,7 @@ cmd_help() {
   echo "                           Background auto-switch (see below)"
   echo "  claude-swap watch stop   Stop the watcher"
   echo "  claude-swap watch status Watcher status, each group's watch + log"
-  echo "  claude-swap watch <g> [on|off | seats <n> ...|all | resets on|off | order <key>]"
+  echo "  claude-swap watch <g> [on|off | seats <n> ...|all | resets on|off | order <key> | leave <pct>|off]"
   echo "                           Group g's own watch (general's moves the shared login):"
   echo "                           on or off, the seats it moves among (all: every seat of g),"
   echo "                           whether it spends free resets, and the order it goes by"
@@ -8062,7 +8092,8 @@ for g, ns, strays in tables:
             + oauth.left_out_reason(store, r["n"], r["error"], r.get("plan"), is_free(r.get("plan")))
             + ")" for r in out)))
 
-    ld = engine.lane_decide(seats, ln, rot, now_ts, {}, False, PREF, by) if watched else None
+    ld = (engine.lane_decide(seats, ln, rot, now_ts, {}, False, PREF, by,
+                            soft=oauth.watch_leave(store, g)) if watched else None)
     if ld is None:
         ld = engine.decide(seats, ln, now_ts, {}, False, PREF, crit)
     t = ld["target"]
@@ -10374,7 +10405,8 @@ def lane_step(store, rows, model, group=None):
     # where to: the order the group's watch goes by (claude-swap watch <g> order)
     order = oauth.watch_order(store, k or oauth.default_group(store))
     d = engine.lane_decide(rows, ln, pool, time.time(),
-                           engine.with_resets_of(ls, others), resets, model, order=order)
+                           engine.with_resets_of(ls, others), resets, model, order=order,
+                           soft=oauth.watch_leave(store, k or oauth.default_group(store)))
     lane_said(k, f"{them}: {d['reason']}" if d else
               f"{them} on #{ln}" + (" (not among the ones the watch moves them on)"
                                     if len(pool) > 1 else " (the watch does not move them)"))

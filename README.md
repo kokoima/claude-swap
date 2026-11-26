@@ -487,7 +487,7 @@ tailscale serve --bg --https=10002 http://127.0.0.1:10002
 | `claude-swap watch start [--auto-reset]` | Background auto-switcher (LaunchAgent on macOS) — see watch mode |
 | `claude-swap watch stop` | Stop the watcher |
 | `claude-swap watch status` | Watcher state + last probe + log tail |
-| `claude-swap watch <g> [on\|off \| seats <n ...>\|all \| resets on\|off \| order <key>]` | Group g's own watch: on or off, the seats it moves among, whether it spends free resets, the order it goes by |
+| `claude-swap watch <g> [on\|off \| seats <n ...>\|all \| resets on\|off \| order <key> \| leave <pct>\|off]` | Group g's own watch: on or off, the seats it moves among, whether it spends free resets, the order it goes by, and a soft 5h level (`leave 90`): its lane leaves a seat past that % of the 5h when another seat has room, so its sessions rarely hit the wall, and stays up to the hard limit when none has |
 | `claude-swap reset <n> [full\|fable] [--grant <id>] [--yes\|--preview]` | Spend one of account N's free resets, by kind (default: what helps now); shows what it clears, asks for `yes` unless `--yes`; `--preview` only shows it and the grant id |
 | `claude-swap add [--reserved]` | Add a new account (`--reserved`: see Reserved accounts) |
 | `claude-swap remove <n>` | Remove an account |
