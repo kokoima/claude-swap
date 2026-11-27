@@ -334,7 +334,7 @@ is exactly the order of earlier versions:
 | Key | Puts first |
 |-----|------------|
 | `caduca` | What is lost first: quota that lapses (weekly renewal or plan end) soonest |
-| `sin-cortes` | The longest run without a cut: the room left on the tightest limit, in 5-hour windows. Each limit is timed at its own pace, measured from the watch log (a full 5h window costs about 25% of the week on Max 20x, 17% on Team); a 5h window that is not running does not count |
+| `sin-cortes` | The longest run without a cut: the room left on the tightest limit, in 5-hour windows. Each limit is timed at its own pace, measured from the watch log (a full 5h window costs about 25% of the week on Max 20x, 17% on Team); a 5h window that is not running does not count. A week lost within a day (it renews, or the plan ends) with at least one full 5h window of it left goes first: that quota would go unused |
 | `libre` | The most free right now: the lowest of 5h, week and the model's limit |
 | `semana` | The most week left |
 | `libera` | What frees up first: the 5h window that renews soonest (useful at the wall) |
@@ -352,7 +352,11 @@ In the menu, `o` shows the next criterion and `o1`–`o5` picks one. Under
 `libre`, `semana` and `sin-cortes` the watch uses the criterion to choose
 where to go when it has to leave an account; it does not switch back on
 its own to a better-ranked one, so as not to rebuild prompt caches every
-few minutes. The margin, reset and one-reset-per-look rules are the same
+few minutes. The one exception is `sin-cortes`' week lost within a day:
+once such an account has half its 5h free, the watch switches to it (after the usual
+15 minutes since the last switch, and not over a pick by hand), as the
+quota it would lose is worth a cache rebuild. `check` and the web tag it
+«last day, used first». The margin, reset and one-reset-per-look rules are the same
 under every criterion.
 
 ### Model limits and reset kinds

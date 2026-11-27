@@ -343,7 +343,8 @@ class Burn(unittest.TestCase):
 class DecideByOrder(unittest.TestCase):
     """The watch under a group's order: where it goes when it must leave is
     the first of that order with room; the margin, the resets and «one reset a
-    look» do not change. Only caduca and libera come back by themselves."""
+    look» do not change. Only caduca and libera come back by themselves (and
+    sin-cortes to a week lost within a day: SinCortesLastDay)."""
 
     def rows(self, **over):
         rows = {
@@ -407,6 +408,103 @@ class DecideByOrder(unittest.TestCase):
         rows = self.rows(a2={"u5": 0, "u7": 95}, a3={"u5": 30, "u7": 10})
         # #2: 5% of week left = 0.2 windows; #3: 0.7 windows of its 5h
         self.assertEqual(E.decide(rows, 1, NOW, {}, order="sin-cortes")["target"], 3)
+
+
+class SinCortesLastDay(unittest.TestCase):
+    """sin-cortes (1.26.3): a week lost within a day (caduca's LAST_DAY) with
+    at least a full 5h window of it left goes before the rest, and the watch
+    comes back to it once it has room: that quota would go unused at its
+    renewal. Short of a window it does not: the 5h's leave would come after
+    the week's wall."""
+
+    def rows(self, **over):
+        rows = {
+            # #1: the most room, its week renews in six days
+            1: acct(1, u5=0, u7=10, r7=NOW + 150 * H),
+            # #2: its week renews in 20 h with 35% left: 1.4 windows on Max
+            2: acct(2, u5=30, u7=65, r5=NOW + 2 * H, r7=NOW + 20 * H),
+            # #3: little room, its week renews in four days
+            3: acct(3, u5=50, u7=60, r5=NOW + 3 * H, r7=NOW + 100 * H),
+        }
+        for n, f in over.items():
+            rows[int(n[1:])].update(f)
+        return list(rows.values())
+
+    def test_which_weeks_are_lost_first(self):
+        r = acct(9, u5=0, u7=65, r7=NOW + 20 * H)
+        self.assertTrue(E.lost_first(r, NOW))
+        self.assertTrue(E.lost_first(dict(r, u7=75), NOW), "exactly one window left (25 on Max)")
+        self.assertFalse(E.lost_first(dict(r, u7=80), NOW), "0.8 windows: the week's wall first")
+        self.assertFalse(E.lost_first(dict(r, r7=NOW + 30 * H), NOW), "not within a day")
+        self.assertFalse(E.lost_first(dict(r, r7=None), NOW), "no week running")
+        self.assertFalse(E.lost_first(dict(r, u7=None), NOW), "no week figure")
+        self.assertTrue(E.lost_first(dict(r, r7=NOW + 300 * H, plan_end=NOW + 5 * H), NOW),
+                        "a plan that ends loses the week too")
+        # Team: a window is 17% of the week
+        self.assertTrue(E.lost_first(dict(r, u7=83, plan=TEAM), NOW))
+        self.assertFalse(E.lost_first(dict(r, u7=84, plan=TEAM), NOW))
+        # a measured R wins over the plan's
+        self.assertFalse(E.lost_first(dict(r, rate={"week": 40, "model": 40, "measured": True,
+                                                    "burn": None, "five_idle": False}), NOW))
+
+    def test_a_week_lost_within_a_day_goes_first(self):
+        self.assertEqual(ns(E.listing(self.rows(), NOW, None, "sin-cortes")), [2, 1, 3])
+        # the other orders are as they were
+        self.assertEqual(ns(E.listing(self.rows(), NOW, None, "semana")), [1, 3, 2])
+        self.assertEqual(ns(E.listing(self.rows(), NOW, None, "caduca")), [2, 3, 1])
+
+    def test_not_with_less_than_a_window_of_week_or_more_than_a_day_away(self):
+        self.assertEqual(ns(E.listing(self.rows(a2={"u7": 80}), NOW, None, "sin-cortes")), [1, 2, 3])
+        self.assertEqual(ns(E.listing(self.rows(a2={"r7": NOW + 30 * H}), NOW, None, "sin-cortes")),
+                         [1, 2, 3])
+
+    def test_the_watch_comes_back_to_it_once_it_has_room(self):
+        state = {"last_switch": NOW - 1 * H}
+        d = E.decide(self.rows(), 1, NOW, state, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("switch", 2))
+        self.assertIn("#2 goes first", d["reason"])
+        # not before the dwell time...
+        d = E.decide(self.rows(), 1, NOW, {"last_switch": NOW - 60}, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("stay", 1))
+        self.assertEqual(d["wake"], NOW - 60 + E.MIN_DWELL)
+        # ...nor over a pick by hand
+        d = E.decide(self.rows(), 1, NOW, dict(state, manual=True), order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("stay", 1))
+        # nor for the last points of its 5h: a switch back is worth half a 5h
+        d = E.decide(self.rows(a2={"u5": E.BACK_5H + 1}), 1, NOW, state, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("stay", 1))
+        d = E.decide(self.rows(a2={"u5": E.BACK_5H}), 1, NOW, state, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("switch", 2))
+        # nor to one without room (its 5h past ROOM_5H)
+        d = E.decide(self.rows(a2={"u5": 85}), 1, NOW, state, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"], d["reason"]), ("stay", 1, "#1 goes first"))
+
+    def test_from_one_lost_first_to_another_it_does_not_switch(self):
+        rows = self.rows(a1={"u7": 50, "r7": NOW + 10 * H})
+        self.assertTrue(E.lost_first(rows[0], NOW))
+        d = E.decide(rows, 1, NOW, {"last_switch": NOW - 1 * H}, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("stay", 1))
+
+    def test_check_and_the_web_tell_it(self):
+        view = {e["n"]: e for e in W.order_view(self.rows(), NOW, None, set(), "sin-cortes")}
+        self.assertEqual([view[n]["lost_first"] for n in (1, 2, 3)], [False, True, False])
+        view = {e["n"]: e for e in W.order_view(self.rows(), NOW, None, set(), "caduca")}
+        self.assertFalse(view[2]["lost_first"], "only sin-cortes takes it first")
+        self.assertTrue(view[2]["last_day"])
+        src = open(SCRIPT).read()
+        self.assertEqual(src.count('e.lost_first ? "last day, used first" : "last day"'), 2)
+        self.assertTrue('crit == "sin-cortes" and engine.lost_first(e, now_ts, PREF)' in src)
+
+    def test_a_lane_goes_to_it_and_its_soft_leave_too(self):
+        lane = [dict(r, reserved=True) for r in self.rows()]
+        state = {"last_switch": NOW - 1 * H}
+        d = E.lane_decide(lane, 1, [1, 2, 3], NOW, state, order="sin-cortes")
+        self.assertEqual((d["action"], d["target"]), ("switch", 2))
+        # on #3 past its soft level, it leaves for #2 before #1
+        lane = [dict(r, reserved=True) for r in self.rows(a3={"u5": 91})]
+        d = E.lane_decide(lane, 3, [1, 2, 3], NOW, dict(state, manual=True),
+                          order="sin-cortes", soft=90)
+        self.assertEqual((d["action"], d["target"]), ("switch", 2))
 
 
 # ---------------------------------------------------------------- the watch log

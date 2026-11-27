@@ -24,7 +24,7 @@
 
 set -e
 
-VERSION="1.26.2"
+VERSION="1.26.3"
 STORE="${CLAUDE_SWAP_STORE:-$HOME/.claude/claude-swap.json}"
 # A session of `claude-swap run` on a full login has its lane's own
 # CLAUDE_CONFIG_DIR, which the commands it runs inherit: claude-swap itself
@@ -215,6 +215,9 @@ def priority(r, now):
 # only caduca and libera come back by themselves (a quota about to be lost,
 # a 5h window about to renew, is worth a switch; a few points of room are
 # not: every switch makes the open sessions rebuild their prompt cache).
+# sin-cortes (1.26.3) puts first, and comes back to, a week that is lost
+# within LAST_DAY with LOST_MIN windows of it left (lost_first): that much
+# quota is worth a switch too.
 # The margins, the resets and «one reset a look» are the same in all.
 CADUCA = "caduca"
 ORDERS = (("caduca", "What is lost first"), ("sin-cortes", "Longest without a cut"),
@@ -232,6 +235,8 @@ ORDER_PHRASES = {"caduca": "what is lost first", "sin-cortes": "the longest with
 # 17, as measured by hand on Team seats; any other plan: 10.
 PER_WINDOW = {"team": 17, "max_20x": 25}
 PER_WINDOW_DEFAULT = 10
+LOST_MIN = 1.0          # sin-cortes: a week lost within LAST_DAY goes first with this many windows left
+BACK_5H = 50            # ...and the watch comes back to it once its 5h is at or below this
 RATE_GAP = 30 * 60      # readings further apart than this are not one stretch
 RATE_MIN_5H = 20        # a stretch counts once its 5h rose this much (rounding)
 BURN_FRESH = 15 * 60    # the pace counts only with a reading this recent...
@@ -417,6 +422,19 @@ def eta_min(r, model=None):
     return first_cut(r, model)[0]
 
 
+def lost_first(r, now, model=None):
+    """sin-cortes (1.26.3): whether r's week is lost within LAST_DAY (its
+    renewal or its plan's end, deadline) with at least LOST_MIN full 5h
+    windows of it left (100 - 7d over rate_of's R): quota that would go
+    unused, so it goes before the rest, and the watch comes back to it once
+    it has room. Short of a window it does not: the lane would hit the
+    week's wall before its 5h's leave."""
+    u7 = r.get("u7")
+    if u7 is None or deadline(r, now) - now >= LAST_DAY:
+        return False
+    return (100 - min(100, u7)) / rate_of(r)["week"] >= LOST_MIN
+
+
 def frees_at(r, now, model=None):
     """libera: when the account's 5h is fresh again: a blocked one's unblock
     (INF if unknown or never), else its 5h window's renewal (INF with no
@@ -431,7 +449,8 @@ def order_key(r, now, model=None, order=CADUCA):
     """r's place under order, smallest first. An order not known is caduca."""
     if order == "sin-cortes":
         h = headroom(r, model)[0]
-        return (-(h if h is not None else 0), load(r, model), priority(r, now), r["n"])
+        return (0 if lost_first(r, now, model) else 1, -(h if h is not None else 0),
+                load(r, model), priority(r, now), r["n"])
     if order == "libre":
         return (load(r, model), priority(r, now), r["n"])
     if order == "semana":  # a week not known goes after the known ones
@@ -462,9 +481,14 @@ def listing(rows, now, model=None, order=CADUCA):
 def goes_first(a, b, now, model=None, order=CADUCA):
     """Whether a is worth a switch from b, the account in use and not at its
     limit: under caduca its quota is lost first (up to 1.22), under libera
-    its 5h window renews first; under the others never (see ORDERS)."""
+    its 5h window renews first, under sin-cortes its week is lost within a
+    day and b's is not (lost_first, 1.26.3) and its 5h is at BACK_5H or
+    below; under the others never (see ORDERS)."""
     if order == "libera":
         return frees_at(a, now, model) < frees_at(b, now, model)
+    if order == "sin-cortes":  # a switch back rebuilds every cache: half a 5h at least
+        return (lost_first(a, now, model) and not lost_first(b, now, model)
+                and (a.get("u5") or 0) <= BACK_5H)
     if order in ORDER_KEYS and order != CADUCA:
         return False
     return priority(a, now) < priority(b, now)
@@ -4326,6 +4350,8 @@ def order_view(rows, now, model, marked, order=None):
             "deadline_kind": (None if d == engine.INF else
                               "plan ends" if d == e.get("plan_end") else "renews"),
             "last_day": engine.tier(e, now) == 0,
+            # sin-cortes takes it first (1.26.3)
+            "lost_first": order == "sin-cortes" and engine.lost_first(e, now, model),
             "full_reset": engine.holds_reset(e, now),
             "model_reset": mine[0].get("model") if mine else None,
             "little_room": not engine.roomy(e, now, model),
@@ -8011,6 +8037,8 @@ def note(e, crit=engine.CADUCA):
         txt = ("plan ends " if d == e["plan_end"] else "renews ") + when(d)
     tags = {0: [paint(YELLOW, "last day")], 1: [paint(GREEN, "holds a full reset")]}.get(
         engine.tier(e, now_ts), [])
+    if crit == "sin-cortes" and engine.lost_first(e, now_ts, PREF):  # 1.26.3
+        tags = [paint(YELLOW, "last day, used first")]
     mine = engine.grants_of(e, now_ts, engine.MODEL, PREF)
     if mine:
         name = mine[0]["model"]
@@ -13257,7 +13285,7 @@ function orderNote(e) {
   } else {
     out.push(["", e.deadline == null ? "no week running"
       : (e.deadline_kind === "plan ends" ? "plan ends " : "renews ") + when(e.deadline)]);
-    if (e.last_day) out.push(["t-warn", "last day"]);
+    if (e.last_day) out.push(["t-warn", e.lost_first ? "last day, used first" : "last day"]);
     else if (e.full_reset) out.push(["t-ok", "holds a full reset"]);
     if (e.model_reset) out.push(["t-ok", "holds " + (/^[aeiou]/i.test(e.model_reset) ? "an " : "a ") + e.model_reset + " reset"]);
     if (e.little_room) out.push(["faint", "little room"]);
@@ -13628,7 +13656,7 @@ const Views = (() => {
     const out = [];
     if (e.blocked) out.push(["t-bad", e.unblock_at ? "blocked until " + dayWord(e.unblock_at) + hm(e.unblock_at) : "blocked"]);
     else {
-      if (e.last_day) out.push(["t-warn", "last day"]);
+      if (e.last_day) out.push(["t-warn", e.lost_first ? "last day, used first" : "last day"]);
       if (e.full_reset) out.push(["t-ok", "full reset"]);
       if (e.model_reset) out.push(["t-ok", e.model_reset + " reset"]);
       if (e.little_room) out.push(["faint", "little room"]);
