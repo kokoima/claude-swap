@@ -558,6 +558,23 @@ class WatchOrder(unittest.TestCase):
             src = f.read()
         self.assertTrue("soft=oauth.watch_leave(store, k or oauth.default_group(store))" in src)
 
+    def test_a_busy_lane_is_looked_at_between_full_looks(self):
+        # 1.26.1: the lanes' seats alone every LANE_QUICK s while napping,
+        # their turn at once past the soft level; general's wall does not
+        # stretch the looks while a lane is busy
+        with open(SCRIPT) as f:
+            src = f.read()
+        nap = src[src.index("def nap(seconds):"):src.index("# launchd and `watch stop`")]
+        self.assertTrue("if lane_quick():" in nap and "min(LANE_QUICK, left)" in nap)
+        quick = src[src.index("def lane_quick():"):src.index("def nap(seconds):")]
+        self.assertTrue("probe(store[\"accounts\"][ln - 1])" in quick)
+        self.assertTrue("u5 >= (soft or engine.LEAVE) or early" in quick)
+        # 1.26.2: at the pace seen, it leaves before the wall
+        self.assertTrue("u5 + pace * (LANE_QUICK + LANE_AHEAD) >= 100" in quick)
+        self.assertTrue("lane_step(view, new, model, key)" in quick)
+        self.assertTrue("last_look.update(rows=rows, model=model)" in src)
+        self.assertRegex(src, r"cadence = 600 [^\n]*\n\s*if lane_peak >= 60:\n\s*cadence = 180")
+
     def test_the_watch_follows_each_groups_order(self):
         # the daemon: general's turn and every lane's take their group's order
         with open(SCRIPT) as f:

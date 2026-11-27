@@ -24,7 +24,7 @@
 
 set -e
 
-VERSION="1.26.0"
+VERSION="1.26.2"
 STORE="${CLAUDE_SWAP_STORE:-$HOME/.claude/claude-swap.json}"
 # A session of `claude-swap run` on a full login has its lane's own
 # CLAUDE_CONFIG_DIR, which the commands it runs inherit: claude-swap itself
@@ -10596,20 +10596,86 @@ def login_tick():
                                  or int(k.split(":")[1]) / 1000 > now - 30 * 86400]
         save_state()
 
+last_look = {"rows": None, "model": None}
+LANE_QUICK = 10  # seconds between quick looks at the lanes' seats
+LANE_AHEAD = 40  # leave early when the seat would reach 100% within this (s)
+lane_seen = {}   # lane key -> (when, seat, 5h %) of its last quick look
+
+def lane_quick():
+    """Between looks (1.26.1): each watched lane's seat alone, one call, every
+    LANE_QUICK s. A full look probes every account and comes up to 10 min
+    apart, while a busy lane burns a seat's 5h in minutes (27-nov: from 93%
+    to 100% between two looks, its sessions cut). Past its group's soft level
+    (watch <g> leave) or at its limit, the lane's turn runs at once, on that
+    seat's fresh figures and the last look's for the others. Its pace counts
+    too: 30 agents burn a seat's 5h at ~20%/min (27-nov, 61% to 100% in 2 min),
+    so with a soft level set the lane leaves below it when, at the pace seen
+    since the last quick look, the seat would hit 100% before the next one
+    could act (LANE_QUICK + LANE_AHEAD).
+    -> whether a lane moved (the next full look comes early)"""
+    rows, model = last_look["rows"], last_look["model"]
+    if not rows:
+        return False
+    try:
+        with open(store_path) as f:
+            store = json.load(f)
+    except Exception:
+        return False
+    moved = False
+    for k in oauth.lane_groups(store):
+        key = oauth.lane_key(store, k)
+        pool, _ = oauth.lane_watch(store, key, auto_reset)
+        ln = oauth.lane_of(store, key)
+        if not ln or len(pool) < 2 or ln not in pool:
+            continue
+        fresh = probe(store["accounts"][ln - 1])
+        if fresh.get("error") or fresh.get("u5") is None:
+            continue
+        name = key or oauth.default_group(store)
+        soft = oauth.watch_leave(store, name)
+        now, u5 = time.time(), fresh["u5"]
+        seen, lane_seen[key] = lane_seen.get(key), (now, ln, u5)
+        pace = (max(0.0, (u5 - seen[2]) / (now - seen[0]))
+                if seen and seen[1] == ln and now > seen[0] else 0.0)
+        early = bool(soft) and u5 < soft and u5 + pace * (LANE_QUICK + LANE_AHEAD) >= 100
+        if not (fresh.get("rate_limited") or u5 >= (soft or engine.LEAVE) or early):
+            continue
+        view = store
+        if early:
+            # its turn judges it as past the soft level: leave now, at this pace
+            view = json.loads(json.dumps(store))
+            view["watch_groups"][name]["leave"] = max(1, int(u5))
+            log(f"{oauth.lane_label(store, key)}: #{ln} at {u5:g}% of its 5h, rising"
+                f" {pace * 60:.0f}%/min: it would hit the wall before the next look")
+        new = [dict(r, **fresh) if r["n"] == ln else r for r in rows]
+        d, _, _ = lane_step(view, new, model, key)
+        moved = moved or bool(d and d["action"] in ("switch", "reset"))
+    return moved
+
 def nap(seconds):
-    """Sleep, minding the logins every minute. Wakes early when the active
-    account changes under the watch (a swap by hand, or a /login)."""
+    """Sleep, minding the logins every minute and the lanes' seats every
+    LANE_QUICK s (lane_quick). Wakes early when the active account changes
+    under the watch (a swap by hand, or a /login), or a lane was moved."""
     end = time.time() + seconds
     try:
         with open(store_path) as f:
             start = json.load(f).get("active")
     except Exception:
         start = None
+    ticked = time.time()
     while True:
         left = end - time.time()
         if left <= 0:
             return
-        time.sleep(min(60, left))
+        time.sleep(min(LANE_QUICK, left))
+        try:
+            if lane_quick():
+                return
+        except Exception as e:
+            log(f"quick lane look failed: {type(e).__name__}: {e}")
+        if time.time() - ticked < 60:
+            continue
+        ticked = time.time()
         login_tick()
         try:
             with open(store_path) as f:
@@ -10669,6 +10735,7 @@ while True:
         if any(oauth.watch_order(store, g) == "sin-cortes"
                for g in [oauth.GENERAL] + list(oauth.groups_of(store))):
             rows = engine.with_rates(rows, oauth.usage_history(LOG_PATH), time.time(), model)
+        last_look.update(rows=rows, model=model)
         p = next((r for r in rows if r["n"] == active), None)
         desc = engine.usage(p, model) if p else "no data"
         # the shared login (general): never touched while its watch is off;
@@ -10706,6 +10773,8 @@ while True:
         cadence = 600 if top < 80 else (180 if top < 95 else 60)
         if d and d["action"] == "wall":
             cadence = 600  # nothing to switch to: no point probing every minute
+            if lane_peak >= 60:
+                cadence = 180  # but a busy lane needs fresh figures to move on
             if not state.get("wall_noted"):
                 when = f" — first one free at {clock(d['wake'])}" if d["wake"] else ""
                 holders = [f"#{r['n']}" for r in rows if r.get("grants")
